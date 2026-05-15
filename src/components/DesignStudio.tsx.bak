@@ -1,0 +1,427 @@
+import { useRef, useState, useCallback, useEffect } from "react";
+import { Upload, Move, X, Sparkles, Loader2, Wand2, Minus, Plus } from "lucide-react";
+import { useShirt } from "@/context/ShirtContext";
+
+const SHIRT_FRONT: Record<string, string> = {
+  white: "/shirt-white.png",
+  black: "/shirt-black.png",
+  navy: "/shirt-navy.png",
+  red: "/shirt-red.png",
+};
+const SHIRT_BACK: Record<string, string> = {
+  white: "/shirt-white-back.png",
+  black: "/shirt-black-back.png",
+  navy: "/shirt-navy-back.png",
+  red: "/shirt-red-back.png",
+};
+
+const COLOR_MAP: Record<string, string> = {
+  white: "#FFFFFF",
+  black: "#111111",
+  navy: "#1E3A8A",
+  red: "#DC2626",
+};
+
+// Print area as a percentage of the shirt bounding box
+const PRINT_AREA_FRONT = { x: 0.175, y: 0.22, w: 0.65, h: 0.46 };
+const PRINT_AREA_BACK  = { x: 0.175, y: 0.20, w: 0.65, h: 0.50 };
+
+type DesignMode = "upload" | "ai";
+type ShirtView = "front" | "back";
+
+export default function DesignStudio() {
+  const {
+    state,
+    setColor,
+    setDesignImage,
+    setDesignPosition,
+    setDesignScale,
+    setHasBackPrint,
+    setBackDesignImage,
+    setBackDesignPosition,
+    setBackDesignScale,
+  } = useShirt();
+
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const [isDragging, setIsDragging] = useState(false);
+  const [dragStart, setDragStart] = useState({ x: 0, y: 0 });
+  const [shirtLoaded, setShirtLoaded] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const backFileInputRef = useRef<HTMLInputElement>(null);
+  const designImageRef = useRef<HTMLImageElement | null>(null);
+  const shirtImageRef = useRef<HTMLImageElement | null>(null);
+  const [view, setView] = useState<ShirtView>("front");
+  const [backDesignMode, setBackDesignMode] = useState<DesignMode>("upload");
+  const [backPrompt, setBackPrompt] = useState("");
+  const [backGenerating, setBackGenerating] = useState(false);
+  const [backAiError, setBackAiError] = useState("");
+
+  const isFront = view === "front";
+  const currentShirtImages = isFront ? SHIRT_FRONT : SHIRT_BACK;
+  const printAreaPct = isFront ? PRINT_AREA_FRONT : PRINT_AREA_BACK;
+
+  const currentDesignImage   = isFront ? state.designImage       : state.backDesignImage;
+  const currentDesignPos     = isFront ? state.designPosition    : state.backDesignPosition;
+  const currentDesignScale   = isFront ? state.designScale       : state.backDesignScale;
+  const setCurrentDesignPos  = isFront ? setDesignPosition       : setBackDesignPosition;
+  const setCurrentDesignScale= isFront ? setDesignScale          : setBackDesignScale;
+
+  // Compute shirt bounds and print area on canvas
+  const getShirtLayout = useCallback(() => {
+    const canvas = canvasRef.current;
+    if (!canvas || !shirtImageRef.current) return null;
+    const rect = canvas.getBoundingClientRect();
+    const shirt = shirtImageRef.current;
+    const s = Math.min(rect.width / shirt.naturalWidth, rect.height / shirt.naturalHeight);
+    const w = shirt.naturalWidth * s;
+    const h = shirt.naturalHeight * s;
+    const x = (rect.width - w) / 2;
+    const y = (rect.height - h) / 2;
+    return { x, y, w, h, s };
+  }, [shirtLoaded]);
+
+  const getPrintArea = useCallback(() => {
+    const sl = getShirtLayout();
+    if (!sl) return null;
+    return {
+      x: sl.x + sl.w * printAreaPct.x,
+      y: sl.y + sl.h * printAreaPct.y,
+      w: sl.w * printAreaPct.w,
+      h: sl.h * printAreaPct.h,
+      cx: sl.x + sl.w * (printAreaPct.x + printAreaPct.w / 2),
+      cy: sl.y + sl.h * (printAreaPct.y + printAreaPct.h / 2),
+    };
+  }, [getShirtLayout, printAreaPct]);
+
+  // Clamp position so design stays within print area
+  const clampPosition = useCallback((pos: { x: number; y: number }, scalePct: number) => {
+    const pa = getPrintArea();
+    const design = designImageRef.current;
+    if (!pa || !design) return pos;
+
+    const sl = getShirtLayout();
+    if (!sl) return pos;
+
+    const baseScale = Math.min(pa.w / design.naturalWidth, pa.h / design.naturalHeight);
+    const actualScale = (scalePct / 100) * baseScale;
+    const dw = design.naturalWidth * actualScale;
+    const dh = design.naturalHeight * actualScale;
+
+    // pos is offset from print-area center
+    const maxOffX = Math.max(0, (pa.w - dw) / 2);
+    const maxOffY = Math.max(0, (pa.h - dh) / 2);
+
+    return {
+      x: Math.max(-maxOffX, Math.min(maxOffX, pos.x)),
+      y: Math.max(-maxOffY, Math.min(maxOffY, pos.y)),
+    };
+  }, [getPrintArea, getShirtLayout]);
+
+  const drawCanvas = useCallback(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+
+    const dpr = window.devicePixelRatio || 1;
+    const rect = canvas.getBoundingClientRect();
+    canvas.width = rect.width * dpr;
+    canvas.height = rect.height * dpr;
+    ctx.scale(dpr, dpr);
+    ctx.clearRect(0, 0, rect.width, rect.height);
+
+    if (!shirtImageRef.current) return;
+    const sl = getShirtLayout();
+    if (!sl) return;
+
+    // Draw shirt
+    ctx.drawImage(shirtImageRef.current, sl.x, sl.y, sl.w, sl.h);
+
+    const pa = getPrintArea();
+    if (!pa) return;
+
+    // Draw print area boundary (always visible)
+    ctx.strokeStyle = "rgba(59, 130, 246, 0.35)";
+    ctx.lineWidth = 1.5;
+    ctx.setLineDash([6, 4]);
+    ctx.strokeRect(pa.x, pa.y, pa.w, pa.h);
+    ctx.setLineDash([]);
+
+    // Print area label
+    ctx.fillStyle = "rgba(59, 130, 246, 0.5)";
+    ctx.font = "11px Inter, sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText("MAX PRINT AREA", pa.cx, pa.y - 8);
+
+    // Draw design
+    if (designImageRef.current && currentDesignImage) {
+      const design = designImageRef.current;
+      const baseScale = Math.min(pa.w / design.naturalWidth, pa.h / design.naturalHeight);
+      const actualScale = (currentDesignScale / 100) * baseScale;
+      const dw = design.naturalWidth * actualScale;
+      const dh = design.naturalHeight * actualScale;
+
+      const centerX = pa.cx + currentDesignPos.x;
+      const centerY = pa.cy + currentDesignPos.y;
+      const drawX = centerX - dw / 2;
+      const drawY = centerY - dh / 2;
+
+      ctx.drawImage(design, drawX, drawY, dw, dh);
+
+      // Design bounding box
+      ctx.strokeStyle = "#3B82F6";
+      ctx.lineWidth = 1.5;
+      ctx.setLineDash([4, 3]);
+      ctx.strokeRect(drawX, drawY, dw, dh);
+      ctx.setLineDash([]);
+
+      // Corner handles
+      const hs = 7;
+      ctx.fillStyle = "#3B82F6";
+      [[drawX, drawY], [drawX + dw, drawY], [drawX, drawY + dh], [drawX + dw, drawY + dh]].forEach(([cx, cy]) => {
+        ctx.fillRect(cx - hs / 2, cy - hs / 2, hs, hs);
+      });
+
+      // Center cross
+      ctx.strokeStyle = "rgba(59, 130, 246, 0.35)";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(centerX - 8, centerY); ctx.lineTo(centerX + 8, centerY);
+      ctx.moveTo(centerX, centerY - 8); ctx.lineTo(centerX, centerY + 8);
+      ctx.stroke();
+    }
+  }, [currentDesignImage, currentDesignPos, currentDesignScale, shirtLoaded, getShirtLayout, getPrintArea]);
+
+  useEffect(() => {
+    setShirtLoaded(false);
+    const img = new Image();
+    img.crossOrigin = "anonymous";
+    img.onload = () => { shirtImageRef.current = img; setShirtLoaded(true); };
+    img.src = currentShirtImages[state.color];
+  }, [state.color, view]);
+
+  useEffect(() => {
+    if (currentDesignImage) {
+      const img = new Image();
+      img.crossOrigin = "anonymous";
+      img.onload = () => { designImageRef.current = img; drawCanvas(); };
+      img.src = currentDesignImage;
+    } else {
+      designImageRef.current = null;
+      drawCanvas();
+    }
+  }, [currentDesignImage, drawCanvas]);
+
+  useEffect(() => {
+    if (shirtLoaded) drawCanvas();
+  }, [shirtLoaded, currentDesignPos, currentDesignScale, drawCanvas]);
+
+  // File uploads
+  const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const f = e.target.files?.[0]; if (!f) return;
+    const r = new FileReader(); r.onload = (ev) => setDesignImage(ev.target?.result as string); r.readAsDataURL(f);
+  };
+  const handleBackFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const f = e.target.files?.[0]; if (!f) return;
+    const r = new FileReader(); r.onload = (ev) => setBackDesignImage(ev.target?.result as string); r.readAsDataURL(f);
+  };
+
+  // Scale helpers
+  const setScale = (v: number) => {
+    const clamped = Math.max(10, Math.min(100, v));
+    setCurrentDesignScale(clamped);
+    // Re-clamp position so design stays in bounds after resize
+    const clampedPos = clampPosition(currentDesignPos, clamped);
+    setCurrentDesignPos(clampedPos);
+  };
+  const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
+    if (!currentDesignImage) return;
+    e.preventDefault();
+    setScale(currentDesignScale + (e.deltaY > 0 ? -2 : 2));
+  };
+
+  // Drag helpers
+  const handleMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    if (!currentDesignImage) return;
+    setIsDragging(true);
+    setDragStart({ x: e.clientX - currentDesignPos.x, y: e.clientY - currentDesignPos.y });
+  };
+  const handleMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    if (!isDragging || !currentDesignImage) return;
+    const raw = { x: e.clientX - dragStart.x, y: e.clientY - dragStart.y };
+    setCurrentDesignPos(clampPosition(raw, currentDesignScale));
+  };
+  const handleMouseUp = () => setIsDragging(false);
+
+  const handleTouchStart = (e: React.TouchEvent<HTMLCanvasElement>) => {
+    if (!currentDesignImage) return;
+    const t = e.touches[0];
+    setIsDragging(true);
+    setDragStart({ x: t.clientX - currentDesignPos.x, y: t.clientY - currentDesignPos.y });
+  };
+  const handleTouchMove = (e: React.TouchEvent<HTMLCanvasElement>) => {
+    if (!isDragging || !currentDesignImage) return;
+    const t = e.touches[0];
+    const raw = { x: t.clientX - dragStart.x, y: t.clientY - dragStart.y };
+    setCurrentDesignPos(clampPosition(raw, currentDesignScale));
+  };
+  const handleTouchEnd = () => setIsDragging(false);
+
+  return (
+    <div className="w-full max-w-6xl mx-auto px-4 sm:px-6">
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-8 lg:gap-12 items-start">
+        {/* Controls */}
+        <div className="space-y-8 order-2 lg:order-1">
+          <div>
+            <h2 className="text-3xl sm:text-4xl font-extrabold tracking-tight text-[#1A1A1A] mb-3">
+              Design your tee.
+            </h2>
+            <p className="text-[#6B7280] text-lg">
+              Upload your artwork or let AI create it.
+            </p>
+          </div>
+
+          {/* Front/Back Toggle */}
+          <div className="flex gap-1 p-1 bg-gray-100 rounded-xl">
+            <button onClick={() => setView("front")} className={`flex-1 py-2.5 rounded-lg text-sm font-semibold transition-all ${view === "front" ? "bg-white text-[#1A1A1A] shadow-sm" : "text-gray-500 hover:text-[#1A1A1A]"}`}>Front</button>
+            <button onClick={() => setView("back")} className={`flex-1 py-2.5 rounded-lg text-sm font-semibold transition-all ${view === "back" ? "bg-white text-[#1A1A1A] shadow-sm" : "text-gray-500 hover:text-[#1A1A1A]"}`}>Back</button>
+          </div>
+
+          {isFront && (
+            <div className="space-y-4 animate-fade-in">
+              <FrontDesignControls state={state} onUpload={handleFileUpload} onRemove={() => setDesignImage(null)} fileInputRef={fileInputRef} />
+            </div>
+          )}
+
+          {!isFront && (
+            <div className="space-y-4 animate-fade-in">
+              <div className="flex items-center justify-between p-4 bg-white rounded-xl border border-gray-200">
+                <div>
+                  <p className="font-semibold text-[#1A1A1A]">Add back print</p>
+                  <p className="text-sm text-gray-500">Extra print on the back of the shirt</p>
+                </div>
+                <div className="flex items-center gap-3">
+                  <span className="text-sm font-bold text-[#3B82F6]">+${state.backPrintPrice}</span>
+                  <button onClick={() => setHasBackPrint(!state.hasBackPrint)} className={`w-12 h-7 rounded-full transition-all relative ${state.hasBackPrint ? "bg-[#3B82F6]" : "bg-gray-300"}`}>
+                    <div className={`w-5 h-5 bg-white rounded-full shadow absolute top-1 transition-all ${state.hasBackPrint ? "left-6" : "left-1"}`} />
+                  </button>
+                </div>
+              </div>
+              {state.hasBackPrint && (
+                <div className="animate-fade-in space-y-4">
+                  <BackDesignControls state={state} backDesignMode={backDesignMode} setBackDesignMode={setBackDesignMode} onUpload={handleBackFileUpload} onRemove={() => setBackDesignImage(null)} backFileInputRef={backFileInputRef} backPrompt={backPrompt} setBackPrompt={setBackPrompt} backGenerating={backGenerating} backAiError={backAiError} onGenerate={generateBackAIImage} />
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Color */}
+          <div className="space-y-3">
+            <label className="block text-sm font-semibold text-[#1A1A1A] uppercase tracking-wide">Shirt Colour</label>
+            <div className="flex gap-3">
+              {Object.entries(COLOR_MAP).map(([name, hex]) => (
+                <button key={name} onClick={() => setColor(name)} className={`w-12 h-12 rounded-full border-2 transition-all ${state.color === name ? "border-[#3B82F6] scale-110 shadow-lg" : "border-gray-200 hover:border-gray-400"}`} style={{ backgroundColor: hex }} title={name.charAt(0).toUpperCase() + name.slice(1)} />
+              ))}
+            </div>
+          </div>
+
+          {/* Scale Slider */}
+          {currentDesignImage && (
+            <div className="space-y-3 animate-fade-in">
+              <div className="flex items-center justify-between">
+                <label className="block text-sm font-semibold text-[#1A1A1A] uppercase tracking-wide">
+                  {isFront ? "Front" : "Back"} Print Size
+                </label>
+                <span className="text-xs text-gray-400">100% = max print area</span>
+              </div>
+              <div className="flex items-center gap-3 bg-white rounded-xl border border-gray-200 p-3">
+                <button onClick={() => setScale(currentDesignScale - 3)} className="p-2 hover:bg-gray-100 rounded-lg transition-colors shrink-0"><Minus className="w-4 h-4 text-gray-500" /></button>
+                <div className="flex-1 relative">
+                  <input type="range" min={10} max={100} step={1} value={currentDesignScale} onChange={(e) => setScale(Number(e.target.value))} className="w-full h-2 bg-gray-200 rounded-full appearance-none cursor-pointer accent-[#3B82F6]" />
+                </div>
+                <button onClick={() => setScale(currentDesignScale + 3)} className="p-2 hover:bg-gray-100 rounded-lg transition-colors shrink-0"><Plus className="w-4 h-4 text-gray-500" /></button>
+                <span className="text-sm font-semibold text-[#1A1A1A] w-12 text-right tabular-nums">{currentDesignScale}%</span>
+              </div>
+              <p className="text-xs text-gray-400 flex items-center gap-1 pl-1">
+                <Move className="w-3 h-3 shrink-0" />
+                Drag to reposition within the print area. Scroll on shirt to resize.
+              </p>
+            </div>
+          )}
+        </div>
+
+        {/* Canvas Preview */}
+        <div className="order-1 lg:order-2">
+          <div className="relative bg-white rounded-2xl shadow-xl border border-gray-100 overflow-hidden" style={{ aspectRatio: "3/4" }}>
+            <canvas ref={canvasRef} className={`w-full h-full ${currentDesignImage ? (isDragging ? "cursor-grabbing" : "cursor-grab") : "cursor-default"}`} onWheel={handleWheel} onMouseDown={handleMouseDown} onMouseMove={handleMouseMove} onMouseUp={handleMouseUp} onMouseLeave={handleMouseUp} onTouchStart={handleTouchStart} onTouchMove={handleTouchMove} onTouchEnd={handleTouchEnd} />
+            {!shirtLoaded && <div className="absolute inset-0 flex items-center justify-center"><div className="w-8 h-8 border-2 border-gray-300 border-t-[#3B82F6] rounded-full animate-spin" /></div>}
+          </div>
+          <p className="text-center text-xs text-gray-400 mt-3">Preview only. Final print may vary slightly in placement.</p>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ---- Sub-components (unchanged API) ----
+
+function FrontDesignControls({ state, onUpload, onRemove, fileInputRef }: { state: import("@/context/ShirtContext").ShirtState; onUpload: (e: React.ChangeEvent<HTMLInputElement>) => void; onRemove: () => void; fileInputRef: React.RefObject<HTMLInputElement | null> }) {
+  const [mode, setMode] = useState<DesignMode>("upload");
+  const [prompt, setPrompt] = useState("");
+  const [generating, setGenerating] = useState(false);
+  const [aiError, setAiError] = useState("");
+  const { setDesignImage } = useShirt();
+
+  const generateAIImage = async () => {
+    if (!prompt.trim()) return;
+    setGenerating(true); setAiError("");
+    try {
+      const url = `https://image.pollinations.ai/prompt/${encodeURIComponent(prompt.trim())}?width=512&height=512&nologo=true&seed=${Date.now()}`;
+      const res = await fetch(url); const blob = await res.blob();
+      const dataUrl = await new Promise<string>((r) => { const rd = new FileReader(); rd.onloadend = () => r(rd.result as string); rd.readAsDataURL(blob); });
+      setDesignImage(dataUrl);
+    } catch { setAiError("Generation failed. Try again."); } finally { setGenerating(false); }
+  };
+
+  if (state.designImage) return (
+    <div className="flex items-center gap-3 p-4 bg-white rounded-xl border border-gray-200 animate-fade-in">
+      <div className="w-12 h-12 rounded-lg bg-gray-100 flex items-center justify-center overflow-hidden shrink-0"><img src={state.designImage} alt="Front" className="w-full h-full object-cover" /></div>
+      <div className="flex-1 min-w-0"><p className="text-sm font-medium text-[#1A1A1A] truncate">Front design</p><p className="text-xs text-gray-500">Drag to position, scroll to resize</p></div>
+      <button onClick={onRemove} className="p-2 hover:bg-gray-100 rounded-lg transition-colors"><X className="w-4 h-4 text-gray-500" /></button>
+    </div>
+  );
+
+  return (
+    <div className="space-y-3">
+      <label className="block text-sm font-semibold text-[#1A1A1A] uppercase tracking-wide">Front Design</label>
+      <div className="flex gap-1 p-1 bg-gray-100 rounded-xl">
+        <button onClick={() => setMode("upload")} className={`flex-1 flex items-center justify-center gap-2 py-2.5 rounded-lg text-sm font-semibold transition-all ${mode === "upload" ? "bg-white text-[#1A1A1A] shadow-sm" : "text-gray-500"}`}><Upload className="w-4 h-4" />Upload</button>
+        <button onClick={() => setMode("ai")} className={`flex-1 flex items-center justify-center gap-2 py-2.5 rounded-lg text-sm font-semibold transition-all ${mode === "ai" ? "bg-white text-[#1A1A1A] shadow-sm" : "text-gray-500"}`}><Sparkles className="w-4 h-4" />AI Generate</button>
+      </div>
+      {mode === "upload" && <><input ref={fileInputRef} type="file" accept="image/png,image/jpeg" onChange={onUpload} className="hidden" /><button onClick={() => fileInputRef.current?.click()} className="w-full h-32 border-2 border-dashed border-gray-300 rounded-xl flex flex-col items-center justify-center gap-2 hover:border-[#3B82F6] hover:bg-blue-50/50 transition-all group"><Upload className="w-6 h-6 text-gray-400 group-hover:text-[#3B82F6]" /><span className="text-sm text-gray-500 group-hover:text-[#3B82F6] font-medium">Drop or click to upload</span></button></>}
+      {mode === "ai" && <div className="space-y-3 animate-fade-in"><textarea value={prompt} onChange={(e) => setPrompt(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); generateAIImage(); }}} placeholder="Describe your front design..." className="w-full h-24 px-4 py-3 bg-white border border-gray-200 rounded-xl text-sm focus:border-[#3B82F6] focus:outline-none focus:ring-2 focus:ring-blue-500/20 resize-none" />{aiError && <p className="text-xs text-red-500">{aiError}</p>}<button onClick={generateAIImage} disabled={!prompt.trim() || generating} className={`w-full h-11 rounded-xl font-semibold text-sm flex items-center justify-center gap-2 transition-all ${prompt.trim() && !generating ? "bg-gradient-to-r from-violet-600 to-blue-600 text-white shadow-lg shadow-blue-500/25" : "bg-gray-200 text-gray-400 cursor-not-allowed"}`}>{generating ? <><Loader2 className="w-4 h-4 animate-spin" />Creating...</> : <><Wand2 className="w-4 h-4" />Generate</>}</button></div>}
+    </div>
+  );
+}
+
+function BackDesignControls({ state, backDesignMode, setBackDesignMode, onUpload, onRemove, backFileInputRef, backPrompt, setBackPrompt, backGenerating, backAiError, onGenerate }: { state: import("@/context/ShirtContext").ShirtState; backDesignMode: DesignMode; setBackDesignMode: (m: DesignMode) => void; onUpload: (e: React.ChangeEvent<HTMLInputElement>) => void; onRemove: () => void; backFileInputRef: React.RefObject<HTMLInputElement | null>; backPrompt: string; setBackPrompt: (s: string) => void; backGenerating: boolean; backAiError: string; onGenerate: () => void }) {
+  if (state.backDesignImage) return (
+    <div className="flex items-center gap-3 p-4 bg-white rounded-xl border border-gray-200 animate-fade-in">
+      <div className="w-12 h-12 rounded-lg bg-gray-100 flex items-center justify-center overflow-hidden shrink-0"><img src={state.backDesignImage} alt="Back" className="w-full h-full object-cover" /></div>
+      <div className="flex-1 min-w-0"><p className="text-sm font-medium text-[#1A1A1A] truncate">Back design</p><p className="text-xs text-gray-500">Drag to position, scroll to resize</p></div>
+      <button onClick={onRemove} className="p-2 hover:bg-gray-100 rounded-lg transition-colors"><X className="w-4 h-4 text-gray-500" /></button>
+    </div>
+  );
+
+  return (
+    <div className="space-y-3 animate-fade-in">
+      <label className="block text-sm font-semibold text-[#1A1A1A] uppercase tracking-wide">Back Design</label>
+      <div className="flex gap-1 p-1 bg-gray-100 rounded-xl">
+        <button onClick={() => setBackDesignMode("upload")} className={`flex-1 flex items-center justify-center gap-2 py-2.5 rounded-lg text-sm font-semibold transition-all ${backDesignMode === "upload" ? "bg-white text-[#1A1A1A] shadow-sm" : "text-gray-500"}`}><Upload className="w-4 h-4" />Upload</button>
+        <button onClick={() => setBackDesignMode("ai")} className={`flex-1 flex items-center justify-center gap-2 py-2.5 rounded-lg text-sm font-semibold transition-all ${backDesignMode === "ai" ? "bg-white text-[#1A1A1A] shadow-sm" : "text-gray-500"}`}><Sparkles className="w-4 h-4" />AI Generate</button>
+      </div>
+      {backDesignMode === "upload" && <><input ref={backFileInputRef} type="file" accept="image/png,image/jpeg" onChange={onUpload} className="hidden" /><button onClick={() => backFileInputRef.current?.click()} className="w-full h-32 border-2 border-dashed border-gray-300 rounded-xl flex flex-col items-center justify-center gap-2 hover:border-[#3B82F6] hover:bg-blue-50/50 transition-all group"><Upload className="w-6 h-6 text-gray-400 group-hover:text-[#3B82F6]" /><span className="text-sm text-gray-500 group-hover:text-[#3B82F6] font-medium">Drop or click to upload</span></button></>}
+      {backDesignMode === "ai" && <div className="space-y-3 animate-fade-in"><textarea value={backPrompt} onChange={(e) => setBackPrompt(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); onGenerate(); }}} placeholder="Describe your back design..." className="w-full h-24 px-4 py-3 bg-white border border-gray-200 rounded-xl text-sm focus:border-[#3B82F6] focus:outline-none focus:ring-2 focus:ring-blue-500/20 resize-none" />{backAiError && <p className="text-xs text-red-500">{backAiError}</p>}<button onClick={onGenerate} disabled={!backPrompt.trim() || backGenerating} className={`w-full h-11 rounded-xl font-semibold text-sm flex items-center justify-center gap-2 transition-all ${backPrompt.trim() && !backGenerating ? "bg-gradient-to-r from-violet-600 to-blue-600 text-white shadow-lg shadow-blue-500/25" : "bg-gray-200 text-gray-400 cursor-not-allowed"}`}>{backGenerating ? <><Loader2 className="w-4 h-4 animate-spin" />Creating...</> : <><Wand2 className="w-4 h-4" />Generate</>}</button></div>}
+    </div>
+  );
+}
